@@ -1,0 +1,3 @@
+The following is a short technical explanation of how a CPU cache works, written for a first-year computer science student.
+
+A CPU cache is

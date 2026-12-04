@@ -1,151 +1,147 @@
-# llama.cpp
+# Arc Engine Bonsai
 
-> [!IMPORTANT]
-> **This is the PrismML fork of llama.cpp**, the main line behind the [Bonsai](https://huggingface.co/collections/prism-ml/bonsai) models (branch `prism`, developed as `prism-v7`). It tracks current mainline llama.cpp and adds the fork's low-bit formats and runtime features on top.
->
-> **New here? Start with the [Bonsai-demo](https://github.com/PrismML-Eng/Bonsai-demo) repo.** It downloads the right models and the correct prebuilt binaries for your hardware/backend automatically.
->
-> **Which ternary model file to use:**
->
-> - `*-PQ2_0.gguf` (fork group-128, ggml id 142): preferred on Metal, CUDA, HIP and CPU. About 6% smaller than group-64.
-> - `*-Q2_0_g64.gguf` / 27B `*-Q2_g64.gguf` (official group-64, ggml id 42): runs on every backend here AND on mainline llama.cpp. If unsure, use this. Newer model releases name this file plain `*-Q2_0.gguf`.
-> - `*-Q2_0.gguf` on OLDER model repos is the **deprecated legacy format** (group 128 stored as id 42). It does not load on these builds; the error tells you which file to get instead. If you must run it, use the frozen [`prism-v5`](https://github.com/PrismML-Eng/llama.cpp/tree/prism-v5) line and its final release [`prism-b9601`](https://github.com/PrismML-Eng/llama.cpp/releases/tag/prism-b9601-68faa14).
->
-> **Speculative decoding (dspark)** is supported via mainline's draft-dspark plus fork patches. Drafters published for older model releases need a one-time conversion with `gguf-dspark-to-dflash` (see [SPECULATIVE.md](https://github.com/PrismML-Eng/Bonsai-demo/blob/main/SPECULATIVE.md) in Bonsai-demo); newer releases ship ready-to-use drafters.
->
-> Do NOT build from `prism-v6` (stale mid-migration snapshot) and do NOT mix this fork's `ggml-*` libraries with a stock llama.cpp build.
+A build of [llama.cpp](https://github.com/ggml-org/llama.cpp) for running **Ternary Bonsai 2.5 27B (PTQ1_0)** on the
+**Intel Arc 140V** integrated GPU (Lunar Lake, Xe2) through the SYCL backend with **oneAPI 2026.0**.
 
----
+It is the [PrismML llama.cpp fork](https://github.com/PrismML-Eng/llama.cpp) at commit
+[`41c86f7`](https://github.com/PrismML-Eng/llama.cpp/commit/41c86f7) (which adds the PTQ1_0 / PQ2_0 ternary formats,
+the XMX kernels and the TernSYCL int2 x int8 DPAS kernels), plus a small set of changes measured on an Arc 140V.
+The upstream llama.cpp README is kept as [README.llama.cpp.md](README.llama.cpp.md).
 
-![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
+## What changed
 
-<div align="center">
+All changes are in `ggml/src/ggml-sycl/`. Each one was checked against the unmodified build with the same prompt and
+seed (greedy decoding): the generated text is byte-for-byte identical.
 
-<b>LLM inference in C/C++</b>
+| Change | Where | Default | Effect on the Arc 140V |
+|---|---|---|---|
+| Fused DeltaNet gates accept **F32** gate weights | `ggml-sycl.cpp`, `ggml_sycl_try_dn_gates` | on (`GGML_SYCL_DN_GATES_F32=0` turns it off) | Bonsai 2.5 GGUFs store `ssm_alpha` / `ssm_beta` as F32, so the fused gate kernel (BF16 only) never ran and every DeltaNet layer made two oneMKL `sgemm` calls with n = 1: 96 calls per token. Now one small kernel per layer. Decode about +2.5%. |
+| K-split for huge mat-vecs (`GGML_SYCL_PQ2_XMX_MAXB`) | `pq2_xmx.cpp`, `pq2_xmx_split` | 5 on Lunar Lake, 0 (off) elsewhere | The 248320-row output head reached the thread target without a K split, so every thread walked all of K. Splitting until each thread has at most 5 blocks of 128 gives the head 8-way splits. Decode about +3% on top of the gate change. |
+| Merged same-input XMX mat-vecs (`GGML_SYCL_PQ2_XMX_MULTI`) | `pq2_xmx.cpp`, `ggml-sycl.cpp`, `ggml_sycl_try_pq2_xmx_multi` | off (opt-in) | FFN gate + up, attention q + k + v and DeltaNet qkv + z run as one quantize and one launch. Bit-identical outputs, but no measurable gain on this GPU (see below), so it is opt-in. |
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?filter=v*&color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v0)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+## Results
 
-[ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/issues?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3Aallozaur%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Alhez%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+Arc 140V (8 Xe2 cores, Core Ultra 7 256V, 16 GB LPDDR5X-8533, 8 GB GPU budget), Windows 11, driver 32.0.101.8132,
+oneAPI 2026.0, Ternary Bonsai 2.5 27B PTQ1_0, `-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0`, `llama-bench -lm none`.
 
-</div>
+Decode, `tg128`, tokens/s, mean ± sd of 3 runs each, one interleaved session with the old behaviour at both ends
+(the same binary, the changes switched off by their variables):
 
-## Quick start
+| Configuration (run order) | tg128 |
+|---|---|
+| Old behaviour (start of session) | 9.74 ± 0.02 |
+| + F32 gate fusion | 9.99 ± 0.02 |
+| + `MAXB=20` | 10.11 ± 0.01 |
+| + `MAXB=10` | 10.24 ± 0.01 |
+| + `MAXB=5` (this repo's default) | 10.32 ± 0.00 |
+| Old behaviour (end of session) | 10.07 ± 0.01 |
 
-A few options to get `llama.cpp` installed on your machine:
+Against the mean of the two old-behaviour runs (9.9) that is about +4%. The machine drifts by a few percent over a
+session, which is why every comparison here is interleaved.
 
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
+Prompt, `pp512`: 210 tokens/s on a cool, idle machine with the baseline; these changes do not touch the prompt path.
+Prompt numbers on this laptop swing between about 60 and 210 tokens/s between identical runs (GPU clock and power
+state under Windows' Balanced power mode, plus other GPU users such as animated wallpapers), so compare prompt
+numbers only within one interleaved session.
 
-# powershell
-irm https://llama.app/install.ps1 | iex
+AOT build (`GGML_SYCL_DEVICE_ARCH=lnl-m`) against the JIT build, final code, interleaved, 3 runs each: tg128 9.77 /
+9.83 vs 9.92 / 9.88, the same within noise; greedy output identical. AOT removes the kernel JIT at first use (with a
+cold driver cache the first ~100 decode tokens ran at ~5 t/s on the JIT build); with a warm cache start-up is the same.
+The AOT `ggml-sycl.dll` is ~300 MB and runs on Lunar Lake only.
+
+Unsloth-Studio-style run (`llama-server`, packaged AOT build, no oneAPI on `PATH`, `--mmproj`, `-c 8192`, q8_0 KV,
+`-np 1`): 9.81 t/s decode, 25 t/s on a 28-token prompt.
+
+**Memory:** the XMX weight layout makes the model ~6.8 GB on the GPU, against the Arc 140V's 8 GB GPU budget (16 GB
+laptops). With the vision projector and llama-server's default 4 slots, the first prompt can fail with
+`UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY`; use `-np 1` (or `GGML_SYCL_ENABLE_VMM=0`).
+
+### Paths compared on the way
+
+All measured in the same session as the baseline where noted; outputs compared with the same greedy prompt.
+
+| Configuration | pp512 | tg128 | Output |
+|---|---|---|---|
+| Baseline (XMX weight layout, the Xe2 default) | 209.9 | 9.74 | reference |
+| `GGML_SYCL_DISABLE_XMX=1` (28-byte MMVQ layout) | 45.9 | 10.36 | identical |
+| `GGML_SYCL_DISABLE_XMX=1` + `GGML_SYCL_DYNAMIC_PRECISION=F16` | 115.6 | 9.82 | identical |
+| `GGML_SYCL_PTQ1_T2=all` (TernSYCL 2-bit) | 267.1 | 9.51 | differs (other activation quantization) |
+
+The 28-byte layout decodes about 6% faster but prompt processing falls to a dequantize + fp32 GEMM path, so the XMX
+layout stays the default. `GGML_SYCL_PTQ1_T2=all` is the fastest for long prompts.
+
+### Where decode time goes
+
+VTune `gpu-offload`, decode, per token (about 97 ms):
+
+| Kernels | ms / token | Read bandwidth |
+|---|---|---|
+| FFN gate / up (`pq2_xmx` mat-vec, 2 x 64 per token) | 36 | ~65 GB/s |
+| N = 5120 projections (ffn_down, ssm_out, attn_output) | 27.5 | ~75 GB/s |
+| attn_qkv, attn_gate, attn_q | 17 | ~70-78 GB/s |
+| Gated DeltaNet | 3.5 | |
+| Output head (after `MAXB=5`) | 3.3 | ~100 GB/s |
+
+The mat-vecs reach 65-80 GB/s against about 100-110 GB/s for the best shape. The XVEs are ~70% stalled and ~10-20%
+idle in them; the idle share stays the same when gate and up are merged into one launch and when loads are
+software-pipelined, which points at the K-split SLM reduction (one thread of eight sums the partials) rather than
+launch overhead or load latency. That is the next thing to change.
+
+## Build (Windows)
+
+Requirements: Intel oneAPI Base Toolkit 2026.0, Visual Studio 2022 Build Tools (C++), CMake 3.28+, Ninja, a current
+Intel Arc driver.
+
+```bat
+set "VS2022INSTALLDIR=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"
+call "C:\Program Files (x86)\Intel\oneAPI\2026.0\oneapi-vars.bat"
+
+cmake -S . -B build-sycl2026 -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=icx ^
+  -DGGML_SYCL=ON -DGGML_SYCL_TARGET=INTEL -DGGML_SYCL_F16=OFF ^
+  -DLLAMA_CURL=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
+cmake --build build-sycl2026 --target llama-server llama-bench llama-completion -j 8
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+For an ahead-of-time build for Lunar Lake only (no kernel JIT at first use, larger `ggml-sycl.dll`), add
+`-DGGML_SYCL_DEVICE_ARCH=lnl-m`.
 
-Once installed:
+The binaries need the oneAPI 2026 runtime: run them from a shell where `oneapi-vars.bat` was called, or copy the
+runtime DLLs from `C:\Program Files (x86)\Intel\oneAPI\2026.0\bin` next to them.
 
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
+## Run
 
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```bat
+llama-server -m Ternary-Bonsai-2.5-27B-PTQ1_0.gguf --mmproj Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf ^
+  -ngl 99 -c 8192 -fa on -ctk q8_0 -ctv q8_0
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Built-in web UI against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Built-in web UI against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+Check that the log does not print `SYCL GPU device 0 does not use Level Zero backend`: that means the OpenCL
+backend was picked (usually a mismatched oneAPI runtime on `PATH`), which is slower.
 
-## Description
+Switches added here (environment variables):
 
-The main goal of `llama.cpp` is to enable LLM (and VLM) inference with minimal setup and state-of-the-art performance on
-a wide range of hardware - locally and in the cloud.
+| Variable | Default | Effect |
+|---|---|---|
+| `GGML_SYCL_DN_GATES_F32` | `1` | `0` sends F32 DeltaNet gate weights back to oneMKL. |
+| `GGML_SYCL_PQ2_XMX_MAXB` | `5` on Lunar Lake, else `0` | Max K blocks per thread for XMX mat-vecs (`0` = thread-count rule only). |
+| `GGML_SYCL_PQ2_XMX_TARGET` | `4096` | Thread target of the XMX mat-vec K split. 2048 and 1024 were slower here. |
+| `GGML_SYCL_PQ2_XMX_MULTI` | `0` | `1` merges same-input XMX mat-vecs into one launch. |
+| `GGML_SYCL_PQ2_XMX_MULTI_LOG` | `0` | `N` logs the first N merges. |
 
-- Plain C/C++ implementation without any dependencies
-- Apple silicon is a first-class citizen - optimized via ARM NEON, Accelerate and Metal frameworks
-- AVX, AVX2, AVX512 and AMX support for x86 architectures
-- RVV, ZVFH, ZFH, ZICBOP and ZIHINTPAUSE support for RISC-V architectures
-- 1.5-bit, 2-bit, 3-bit, 4-bit, 5-bit, 6-bit, and 8-bit integer quantization for faster inference and reduced memory use
-- Custom CUDA kernels for running LLMs on NVIDIA GPUs (support for AMD GPUs via HIP and Moore Threads GPUs via MUSA)
-- Vulkan and SYCL backend support
-- CPU+GPU hybrid inference to partially accelerate models larger than the total VRAM capacity
+The upstream switches are documented in [docs/backend/SYCL-bonsai.md](docs/backend/SYCL-bonsai.md).
 
-The `llama.cpp` project is build on top of the [ggml](https://github.com/ggml-org/ggml) library.
+## Reproducing the measurements
 
-## Supported backends
+[scripts/arc140v](scripts/arc140v) has the PowerShell harness used for every number above: `bench.ps1` (llama-bench
+with knobs), `gen.ps1` + `compare.ps1` (greedy output check against a reference), `vtune.ps1` (VTune `gpu-offload`
+per-kernel CSV). Paths to oneAPI and the model are set at the top of each script.
 
-| Backend | Target devices |
-| --- | --- |
-| [BLAS](docs/build.md#blas-build) | All |
-| [BLIS](docs/backend/BLIS.md) | All |
-| [CANN](docs/build.md#cann) | Ascend NPU |
-| [CUDA](docs/build.md#cuda) | Nvidia GPU |
-| [HIP](docs/build.md#hip) | AMD GPU |
-| [Hexagon](docs/backend/snapdragon/README.md) | Snapdragon |
-| [IBM zDNN](docs/backend/zDNN.md) | IBM Z & LinuxONE |
-| [MUSA](docs/build.md#musa) | Moore Threads GPU |
-| [Metal](docs/build.md#metal-build) | Apple Silicon |
-| [OpenCL](docs/backend/OPENCL.md) | Adreno GPU |
-| [OpenVINO [In Progress]](docs/backend/OPENVINO.md) | Intel CPUs, GPUs, and NPUs |
-| [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | All |
-| [SYCL](docs/backend/SYCL.md) | Intel GPU |
-| [VirtGPU](docs/backend/VirtGPU.md) | VirtGPU APIR |
-| [Vulkan](docs/build.md#vulkan) | GPU |
-| [WebGPU](docs/build.md#webgpu) | All |
-| [ZenDNN](docs/build.md#zendnn) | AMD CPU |
+## License
 
-## Documentation
+MIT, as upstream llama.cpp: see [LICENSE](LICENSE). The vendored TernSYCL kernels in `ggml/src/ggml-sycl/ternsycl/`
+are BSD 3-Clause, see their [LICENSE.md](ggml/src/ggml-sycl/ternsycl/LICENSE.md) and
+[NOTICE](ggml/src/ggml-sycl/ternsycl/NOTICE). Other third-party licenses are in [licenses/](licenses).
 
-#### Tools
-
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [GBNF grammars](grammars/README.md)
-
-#### Development
-
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
-
-## Contributing
-
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
-
-## Acknowledgements
-
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+Credits: the ggml / llama.cpp authors; PrismML for the ternary formats and Bonsai models; the Intel SYCL path work
+from Jesse Symons' arc-b580 branch; TernSYCL by Evangelos Georganas, Alexander Heinecke and the libxsmm team.
