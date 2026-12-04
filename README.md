@@ -49,12 +49,34 @@ AOT build (`GGML_SYCL_DEVICE_ARCH=lnl-m`) against the JIT build, final code, int
 cold driver cache the first ~100 decode tokens ran at ~5 t/s on the JIT build); with a warm cache start-up is the same.
 The AOT `ggml-sycl.dll` is ~300 MB and runs on Lunar Lake only.
 
-Unsloth-Studio-style run (`llama-server`, packaged AOT build, no oneAPI on `PATH`, `--mmproj`, `-c 8192`, q8_0 KV,
-`-np 1`): 9.81 t/s decode, 25 t/s on a 28-token prompt.
+Standalone `llama-server` (packaged AOT build, no oneAPI on `PATH`, `--mmproj`, `-c 8192`, q8_0 KV, `-np 1`), one
+greedy request: 9.81 t/s decode, 25 t/s on a 28-token prompt.
 
 **Memory:** the XMX weight layout makes the model ~6.8 GB on the GPU, against the Arc 140V's 8 GB GPU budget (16 GB
 laptops). With the vision projector and llama-server's default 4 slots, the first prompt can fail with
 `UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY`; use `-np 1` (or `GGML_SYCL_ENABLE_VMM=0`).
+
+### Unsloth Studio
+
+Studio starts `llama-server` with `--fit on --parallel 4 --kv-unified`, f16 KV and the vision projector, and its own
+Python backend holds ~450 MB of the GPU budget. With this build as is, that gives (one request each, same machine):
+
+| Settings on top of Studio's flags | Layers on GPU | Decode t/s |
+|---|---|---|
+| none | 45 / 65 | 1.84 |
+| `--parallel 1`, q8_0 KV | fit leaves some on the CPU | 5.29 |
+| `--fit off -ngl 99`, `--parallel 1`, q8_0 KV (XMX layout) | 65 / 65 | out of memory at load |
+| `GGML_SYCL_DISABLE_XMX=1` | 59 / 65 | 7.00 |
+| `GGML_SYCL_DISABLE_XMX=1`, `LLAMA_ARG_FIT_TARGET=256` | 65 / 65 | out of memory at the first prompt (VMM pool) |
+| `GGML_SYCL_DISABLE_XMX=1`, `LLAMA_ARG_FIT_TARGET=256`, `GGML_SYCL_ENABLE_VMM=0` | 65 / 65 | **9.35** (256 tokens) |
+
+So under Studio set these three user environment variables before starting it; Studio passes them to `llama-server`,
+and a user `--fit` margin also stops Studio from adding its own iGPU headroom. The 28-byte layout gives the same
+output and decodes as fast; only long prompts are slower (pp512 ~46 vs ~210 t/s).
+[scripts/arc140v/unsloth-backend.ps1](scripts/arc140v/unsloth-backend.ps1) switches Studio's
+`UNSLOTH_LLAMA_CPP_PATH` to a packaged build (the binaries plus the oneAPI 2026 runtime DLLs in
+`build\bin\Release`) and sets or clears the three variables; [studio-sim.ps1](scripts/arc140v/studio-sim.ps1)
+reproduces Studio's launch outside Studio.
 
 ### Paths compared on the way
 
