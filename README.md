@@ -78,6 +78,13 @@ output and decodes as fast; only long prompts are slower (pp512 ~46 vs ~210 t/s)
 `build\bin\Release`) and sets or clears the three variables; [studio-sim.ps1](scripts/arc140v/studio-sim.ps1)
 reproduces Studio's launch outside Studio.
 
+In Studio itself (v0.1.926-beta), add the model folder under Custom folders, then in the model's run settings set
+**Context 8192** (Auto picks the model's 262144 and leaves 52 layers on the CPU) and **KV Cache Dtype q8_0**, and
+save. With the three variables set that loads all 65 layers on the GPU with 4 slots and the vision projector. The first
+chat in Studio (3319-token prompt from Studio's system prompt and tool definitions, 801 tokens generated) ran at
+92 t/s prompt and 4.8 t/s decode: half the short-prompt number above. Studio's `ngram-mod` speculative decoding made
+no drafts in those 800 tokens; turning it off is not measured yet, nor how much of the gap is the longer context.
+
 ### Paths compared on the way
 
 All measured in the same session as the baseline where noted; outputs compared with the same greedy prompt.
