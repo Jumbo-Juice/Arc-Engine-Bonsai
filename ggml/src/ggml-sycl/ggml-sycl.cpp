@@ -8422,7 +8422,9 @@ static bool ggml_sycl_try_dn_gates(ggml_backend_sycl_context & ctx, ggml_cgraph 
     }
     ggml_tensor * const * n = cgraph->nodes + i;
     static int dbg = getenv("GGML_SYCL_DN_GATES_DEBUG") ? 6 : 0;
-    const bool bf16_mm = n[0]->src[0] && n[0]->src[0]->type == GGML_TYPE_BF16;
+    // bf16 gate weights, or f32 ones (Ternary Bonsai 2.5 GGUFs ship ssm_alpha / ssm_beta as F32, which otherwise go to
+    // two oneMKL sgemm calls per DeltaNet layer at n = 1)
+    const bool bf16_mm = n[0]->src[0] && (n[0]->src[0]->type == GGML_TYPE_BF16 || n[0]->src[0]->type == GGML_TYPE_F32);
     auto why = [&](const char * r) {
         if (dbg > 0 && bf16_mm) {
             --dbg;
@@ -8452,7 +8454,9 @@ static bool ggml_sycl_try_dn_gates(ggml_backend_sycl_context & ctx, ggml_cgraph 
     const ggml_tensor * sa   = n[4]->src[1];
     const int64_t K = wa->ne[0], R = wa->ne[1], M = x->ne[1] * x->ne[2];
     auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
-    if (wa->type != GGML_TYPE_BF16 || wb->type != GGML_TYPE_BF16 || !ggml_is_contiguous(wa) || !ggml_is_contiguous(wb) ||
+    const bool wf32 = wa->type == GGML_TYPE_F32;
+    if (!(wa->type == GGML_TYPE_BF16 || (wf32 && ggml_sycl_knob("GGML_SYCL_DN_GATES_F32", 1))) || wb->type != wa->type ||
+        !ggml_is_contiguous(wa) || !ggml_is_contiguous(wb) ||
         wb->ne[0] != K || wb->ne[1] != R || !f32c(x) || x->ne[0] != K || x->ne[3] != 1 || M < 1 || M > 8 || K % 8 != 0 ||
         !f32c(bias) || ggml_nelements(bias) != R || !f32c(sa) || ggml_nelements(sa) != R || !f32c(n[4]) || !f32c(n[8]) ||
         ggml_nelements(n[4]) != R * M || ggml_nelements(n[8]) != R * M || !f32c(n[0]) || !f32c(n[6])) {
@@ -8483,8 +8487,8 @@ static bool ggml_sycl_try_dn_gates(ggml_backend_sycl_context & ctx, ggml_cgraph 
     if (staged) {
         sa_out = stage.alloc((size_t) 2 * R * M);
     }
-    const uint16_t * pa = (const uint16_t *) wa->data;
-    const uint16_t * pb = (const uint16_t *) wb->data;
+    const char *     pa = (const char *) wa->data;
+    const char *     pb = (const char *) wb->data;
     const float *    px = (const float *) x->data;
     const float *    pbias = (const float *) bias->data;
     const float *    psa   = (const float *) sa->data;
@@ -8496,14 +8500,20 @@ static bool ggml_sycl_try_dn_gates(ggml_backend_sycl_context & ctx, ggml_cgraph 
         const int        g   = it.get_group(0);
         const bool       isb = g >= Ri;
         const int        row = isb ? g - Ri : g;
-        const uint16_t * w   = (isb ? pb : pa) + (size_t) row * Ki;
+        const char *     wrow = (isb ? pb : pa) + (size_t) row * Ki * (wf32 ? 4 : 2);
         const int        tid = it.get_local_id(0);
         float            acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
         for (int k = tid * 8; k < Ki; k += WG * 8) {
-            const sycl::vec<uint16_t, 8> wv = *(const sycl::vec<uint16_t, 8> *) (w + k);
             float wf[8];
+            if (wf32) {  // uniform across the launch
+                const sycl::vec<float, 8> wv = *(const sycl::vec<float, 8> *) ((const float *) wrow + k);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) wf[j] = sycl::bit_cast<float>((uint32_t) wv[j] << 16);
+                for (int j = 0; j < 8; ++j) wf[j] = wv[j];
+            } else {
+                const sycl::vec<uint16_t, 8> wv = *(const sycl::vec<uint16_t, 8> *) ((const uint16_t *) wrow + k);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) wf[j] = sycl::bit_cast<float>((uint32_t) wv[j] << 16);
+            }
             for (int m = 0; m < Mi; ++m) {
                 const float * xr = px + (size_t) m * Ki + k;
 #pragma unroll
@@ -8542,8 +8552,8 @@ static bool ggml_sycl_try_dn_gates(ggml_backend_sycl_context & ctx, ggml_cgraph 
     }
     if (!logged) {
         logged = true;
-        fprintf(stderr, "%s: fused DeltaNet gates active (K=%lld, 2 x %lld rows, %lld tokens)\n", __func__, (long long) K,
-                (long long) R, (long long) M);
+        fprintf(stderr, "%s: fused DeltaNet gates active (%s, K=%lld, 2 x %lld rows, %lld tokens)\n", __func__,
+                wf32 ? "f32" : "bf16", (long long) K, (long long) R, (long long) M);
     }
     i += 8;
     return true;
