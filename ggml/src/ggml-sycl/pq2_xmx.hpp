@@ -18,3 +18,9 @@ bool ggml_sycl_pq2_xmx_reorder(ggml_tensor * src0, dpct::queue_ptr stream);
 // dst = src0 * src1 for a src0 already in the XMX layout; src1 is f32 with contiguous rows, dst is contiguous
 void ggml_sycl_pq2_xmx_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                ggml_tensor * dst);
+
+// dst[m] = src0[m] * src1 for 2..3 XMX-layout weights with the same K on the same activations (1..8 columns): one
+// activation quantize and one launch. Each member's results are bit-identical to its own ggml_sycl_pq2_xmx_mul_mat.
+// false = not launched (shapes the merged kernel does not cover); the caller then runs the members one by one.
+bool ggml_sycl_pq2_xmx_mul_mat_multi(ggml_backend_sycl_context & ctx, int nm, const ggml_tensor * const * src0,
+                                     const ggml_tensor * src1, float * const * dst);

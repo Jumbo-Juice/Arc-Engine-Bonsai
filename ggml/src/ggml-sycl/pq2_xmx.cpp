@@ -215,26 +215,104 @@ static void launch_pq2_xmx(const uint32_t * wq, const uint16_t * wd, const uint3
     });
 }
 
+// default 5 on Lunar Lake (Arc 140V, measured there), 0 = off elsewhere
+int ggml_sycl_pq2_xmx_maxb() {
+    static const int def = ggml_sycl_info().devices[ggml_sycl_get_device()].hw_info.arch == gpu_arch::intel_gpu_lnl_m ? 5 : 0;
+    return ggml_sycl_knob("GGML_SYCL_PQ2_XMX_MAXB", def);
+}
+
 // K split for a tile count: the smallest power of two reaching the thread target, at least two blocks per thread
 template <int MR, int NR>
-static void launch_pq2_xmx_split(const uint32_t * wq, const uint16_t * wd, const uint32_t * a8, const float * as,
-                                 float * dst, int K, int nrows, int ncols, int nrows_dst, dpct::queue_ptr stream) {
+static int pq2_xmx_split(int K, int nrows, int ncols) {
     const int nb      = K / QK_PQ2_0;
     const int n_tiles = ((ncols + 8 * MR - 1) / (8 * MR)) * ((nrows + 16 * NR - 1) / (16 * NR));
     // 32 token tiles (prefill) carry a large SLM reduction, so they split at most in two and only while short
-    const int target    = MR >= 4 ? PQ2_XMX_PREFILL_TARGET_THREADS : PQ2_XMX_TARGET_THREADS;
+    const int target    = MR >= 4 ? PQ2_XMX_PREFILL_TARGET_THREADS :
+                                    ggml_sycl_knob("GGML_SYCL_PQ2_XMX_TARGET", PQ2_XMX_TARGET_THREADS);
     const int max_split = MR >= 4 ? 2 : 16;
+    // GGML_SYCL_PQ2_XMX_MAXB (mat-vec tiles only, 0 = off): also split while a thread would walk more than this many
+    // K blocks. A huge-N mat-vec (the 248320-row output head) reaches the thread target unsplit and then runs every
+    // thread over all of K. Arc 140V, Bonsai 2.5 27B: MAXB=5 splits the head 8 ways, decode +3-4% (tg128 10.15 vs
+    // 9.74-9.99 t/s), outputs unchanged.
+    const int maxb      = MR >= 4 ? 0 : ggml_sycl_pq2_xmx_maxb();
     int       split     = 1;
-    while (split < max_split && n_tiles * split < target && nb >= 4 * split) {
+    while (split < max_split && nb >= 4 * split && (n_tiles * split < target || (maxb > 0 && nb > maxb * split))) {
         split *= 2;
     }
-    switch (split) {
+    return split;
+}
+
+template <int MR, int NR>
+static void launch_pq2_xmx_split(const uint32_t * wq, const uint16_t * wd, const uint32_t * a8, const float * as,
+                                 float * dst, int K, int nrows, int ncols, int nrows_dst, dpct::queue_ptr stream) {
+    switch (pq2_xmx_split<MR, NR>(K, nrows, ncols)) {
         case 1:  launch_pq2_xmx<MR, NR, 1>(wq, wd, a8, as, dst, K, nrows, ncols, nrows_dst, stream);  break;
         case 2:  launch_pq2_xmx<MR, NR, 2>(wq, wd, a8, as, dst, K, nrows, ncols, nrows_dst, stream);  break;
         case 4:  launch_pq2_xmx<MR, NR, 4>(wq, wd, a8, as, dst, K, nrows, ncols, nrows_dst, stream);  break;
         case 8:  launch_pq2_xmx<MR, NR, 8>(wq, wd, a8, as, dst, K, nrows, ncols, nrows_dst, stream);  break;
         default: launch_pq2_xmx<MR, NR, 16>(wq, wd, a8, as, dst, K, nrows, ncols, nrows_dst, stream); break;
     }
+}
+
+// one XMX-layout weight of a merged launch
+struct pq2_xmx_member {
+    const uint32_t * wq;
+    const uint16_t * wd;
+    float *          dst;
+    int              nrows;
+};
+
+// Up to 3 mat-vecs (<= 8 tokens) on the same activations in ONE launch: tiles [t[m], t[m+1]) belong to member m.
+// Each tile runs exactly as in its own launch (same split S, same per-thread code), so the results are bit-identical;
+// what changes is one quantize instead of one per member and one launch instead of 2-3 (opt-in, see
+// ggml_sycl_try_pq2_xmx_multi for the Arc 140V measurements).
+// tiles per member (NR = 2: 32 rows a tile) and where each member's tiles start
+struct pq2_xmx_multi_tiles {
+    int n0, n1, n2, t1, t2, total;
+};
+
+// one call site of pq2_xmx_thread: separate inlined copies per member would triple the kernel
+template <int S>
+ESIMD_INLINE void pq2_xmx_multi_thread(const pq2_xmx_member & m0, const pq2_xmx_member & m1, const pq2_xmx_member & m2,
+                                       const pq2_xmx_multi_tiles & t, const uint32_t * a8, const float * as, int K,
+                                       int ncols, int tile_all, int ks) {
+    const int              sel = tile_all < t.t1 ? 0 : (tile_all < t.t2 ? 1 : 2);
+    const pq2_xmx_member & mm  = sel == 0 ? m0 : (sel == 1 ? m1 : m2);
+    const int              nt  = sel == 0 ? t.n0 : (sel == 1 ? t.n1 : t.n2);
+    const int              tl  = tile_all - (sel == 0 ? 0 : (sel == 1 ? t.t1 : t.t2));
+    pq2_xmx_thread<1, 2, S>(mm.wq, mm.wd, a8, as, mm.dst, K, mm.nrows, ncols, mm.nrows, nt, tl, ks);
+}
+
+template <int S>
+static void launch_pq2_xmx_multi(const pq2_xmx_member m0, const pq2_xmx_member m1, const pq2_xmx_member m2, int nm,
+                                 const uint32_t * a8, const float * as, int K, int ncols, dpct::queue_ptr stream) {
+    constexpr int       TN = 32;  // NR = 2
+    pq2_xmx_multi_tiles t;
+    t.n0    = (m0.nrows + TN - 1) / TN;
+    t.n1    = nm > 1 ? (m1.nrows + TN - 1) / TN : 0;
+    t.n2    = nm > 2 ? (m2.nrows + TN - 1) / TN : 0;
+    t.t1    = t.n0;
+    t.t2    = t.n0 + t.n1;
+    t.total = t.n0 + t.n1 + t.n2;
+    const int total = t.total;
+
+    stream->submit([&](sycl::handler & h) {
+        if constexpr (S > 1) {
+            const sycl::nd_range<1> nd{ sycl::range<1>((size_t) total * S), sycl::range<1>(S) };
+            h.parallel_for(nd, [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                pq2_xmx_multi_thread<S>(m0, m1, m2, t, a8, as, K, ncols, (int) it.get_group(0), (int) it.get_local_id(0));
+            });
+        } else {
+            const size_t global = (size_t) ((total + PQ2_XMX_WG - 1) / PQ2_XMX_WG) * PQ2_XMX_WG;
+            const sycl::nd_range<1> nd{ sycl::range<1>(global), sycl::range<1>(PQ2_XMX_WG) };
+            h.parallel_for(nd, [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                const int tile = (int) it.get_global_id(0);
+                if (tile < total) {
+                    pq2_xmx_multi_thread<1>(m0, m1, m2, t, a8, as, K, ncols, tile, 0);
+                }
+            });
+        }
+    });
 }
 
 } // namespace
@@ -289,6 +367,50 @@ bool ggml_sycl_pq2_xmx_reorder(ggml_tensor * src0, dpct::queue_ptr stream) {
     return true;
 }
 
+// f32 activations (any row strides) -> int8 a8 [ncols][K] + one float scale per 128 values (absmax / 127)
+static void pq2_xmx_quantize(dpct::queue_ptr stream, const ggml_tensor * src1, int K, int8_t * a8, float * as) {
+    const int nb    = K / QK_PQ2_0;
+    const int ne11  = (int) src1->ne[1];
+    const int ne12  = (int) src1->ne[2];
+    const int ncols = (int) (src1->ne[1] * src1->ne[2] * src1->ne[3]);
+        const char * src1_d = (const char *) src1->data;
+    const size_t nb11 = src1->nb[1], nb12 = src1->nb[2], nb13 = src1->nb[3];
+    // one sub-group per (token, 128-block), 8 values per work-item
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) ncols * nb * 16), sycl::range<1>(16)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int grp = (int) it.get_group(0);
+            const int j   = grp / nb;
+            const int b   = grp % nb;
+            const int l   = (int) it.get_local_id(0);
+            const int i1  = j % ne11;
+            const int i2  = (j / ne11) % ne12;
+            const int i3  = j / (ne11 * ne12);
+
+            const float * x = (const float *) (src1_d + i1 * nb11 + i2 * nb12 + i3 * nb13) + b * QK_PQ2_0 + l * 8;
+            float v[8];
+            float amax = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[i] = x[i];
+                amax = sycl::fmax(amax, sycl::fabs(v[i]));
+            }
+            amax = sycl::reduce_over_group(it.get_sub_group(), amax, sycl::maximum<float>());
+            const float d  = amax / 127.0f;
+            const float id = d != 0.0f ? 1.0f / d : 0.0f;
+
+            sycl::vec<int8_t, 8> q;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                q[i] = (int8_t) sycl::round(v[i] * id);
+            }
+            *(sycl::vec<int8_t, 8> *) (a8 + (size_t) j * K + b * QK_PQ2_0 + l * 8) = q;
+            if (l == 0) {
+                as[(size_t) j * nb + b] = d;
+            }
+        });
+}
+
 void ggml_sycl_pq2_xmx_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                ggml_tensor * dst) {
     GGML_ASSERT((src0->type == GGML_TYPE_PQ2_0 || src0->type == GGML_TYPE_PTQ1_0) && src0->ne[2] == 1 &&
@@ -300,8 +422,6 @@ void ggml_sycl_pq2_xmx_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tenso
     const int K     = (int) src0->ne[0];
     const int nrows = (int) src0->ne[1];
     const int nb    = K / QK_PQ2_0;
-    const int ne11  = (int) src1->ne[1];
-    const int ne12  = (int) src1->ne[2];
     const int ncols = (int) (src1->ne[1] * src1->ne[2] * src1->ne[3]);
 
     dpct::queue_ptr stream = ctx.stream();
@@ -312,44 +432,7 @@ void ggml_sycl_pq2_xmx_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tenso
     int8_t * a8 = (int8_t *) GGML_PAD((uintptr_t) a8_alloc.get(), 64);
     float *  as = as_alloc.get();
 
-    {
-        const char * src1_d = (const char *) src1->data;
-        const size_t nb11 = src1->nb[1], nb12 = src1->nb[2], nb13 = src1->nb[3];
-        // one sub-group per (token, 128-block), 8 values per work-item
-        stream->parallel_for(
-            sycl::nd_range<1>(sycl::range<1>((size_t) ncols * nb * 16), sycl::range<1>(16)),
-            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                const int grp = (int) it.get_group(0);
-                const int j   = grp / nb;
-                const int b   = grp % nb;
-                const int l   = (int) it.get_local_id(0);
-                const int i1  = j % ne11;
-                const int i2  = (j / ne11) % ne12;
-                const int i3  = j / (ne11 * ne12);
-
-                const float * x = (const float *) (src1_d + i1 * nb11 + i2 * nb12 + i3 * nb13) + b * QK_PQ2_0 + l * 8;
-                float v[8];
-                float amax = 0.0f;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    v[i] = x[i];
-                    amax = sycl::fmax(amax, sycl::fabs(v[i]));
-                }
-                amax = sycl::reduce_over_group(it.get_sub_group(), amax, sycl::maximum<float>());
-                const float d  = amax / 127.0f;
-                const float id = d != 0.0f ? 1.0f / d : 0.0f;
-
-                sycl::vec<int8_t, 8> q;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    q[i] = (int8_t) sycl::round(v[i] * id);
-                }
-                *(sycl::vec<int8_t, 8> *) (a8 + (size_t) j * K + b * QK_PQ2_0 + l * 8) = q;
-                if (l == 0) {
-                    as[(size_t) j * nb + b] = d;
-                }
-            });
-    }
+    pq2_xmx_quantize(stream, src1, K, a8, as);
 
     const uint32_t * wq = (const uint32_t *) src0->data;
     const uint16_t * wd = (const uint16_t *) ((const uint8_t *) src0->data + (size_t) nrows * nb * PQ2_XMX_QS_BYTES);
@@ -365,6 +448,45 @@ void ggml_sycl_pq2_xmx_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tenso
     }
 }
 
+bool ggml_sycl_pq2_xmx_mul_mat_multi(ggml_backend_sycl_context & ctx, int nm, const ggml_tensor * const * src0,
+                                     const ggml_tensor * src1, float * const * dst) {
+    const int K     = (int) src0[0]->ne[0];
+    const int nb    = K / QK_PQ2_0;
+    const int ncols = (int) (src1->ne[1] * src1->ne[2] * src1->ne[3]);
+    if (nm < 2 || nm > 3 || ncols < 1 || ncols > 8) {
+        return false;
+    }
+    // every member must get the K split it would get alone, so that its sums run in the same order
+    const int      split = pq2_xmx_split<1, 2>(K, (int) src0[0]->ne[1], ncols);
+    pq2_xmx_member m[3];
+    for (int i = 0; i < 3; ++i) {
+        const ggml_tensor * w = src0[i < nm ? i : 0];
+        if (w->ne[0] != K || pq2_xmx_split<1, 2>(K, (int) w->ne[1], ncols) != split) {
+            return false;
+        }
+        m[i] = { (const uint32_t *) w->data,
+                 (const uint16_t *) ((const uint8_t *) w->data + (size_t) w->ne[1] * nb * PQ2_XMX_QS_BYTES),
+                 dst[i < nm ? i : 0], (int) w->ne[1] };
+    }
+
+    dpct::queue_ptr              stream = ctx.stream();
+    ggml_sycl_pool_alloc<int8_t> a8_alloc(ctx.pool(), (size_t) ncols * K + 64);
+    ggml_sycl_pool_alloc<float>  as_alloc(ctx.pool(), (size_t) ncols * nb);
+    int8_t * a8 = (int8_t *) GGML_PAD((uintptr_t) a8_alloc.get(), 64);
+    float *  as = as_alloc.get();
+    pq2_xmx_quantize(stream, src1, K, a8, as);
+
+    const uint32_t * a = (const uint32_t *) a8;
+    switch (split) {
+        case 1:  launch_pq2_xmx_multi<1>(m[0], m[1], m[2], nm, a, as, K, ncols, stream);  break;
+        case 2:  launch_pq2_xmx_multi<2>(m[0], m[1], m[2], nm, a, as, K, ncols, stream);  break;
+        case 4:  launch_pq2_xmx_multi<4>(m[0], m[1], m[2], nm, a, as, K, ncols, stream);  break;
+        case 8:  launch_pq2_xmx_multi<8>(m[0], m[1], m[2], nm, a, as, K, ncols, stream);  break;
+        default: launch_pq2_xmx_multi<16>(m[0], m[1], m[2], nm, a, as, K, ncols, stream); break;
+    }
+    return true;
+}
+
 #else
 
 bool ggml_sycl_pq2_xmx_supports_ne0(int64_t) {
@@ -377,6 +499,11 @@ bool ggml_sycl_pq2_xmx_reorder(ggml_tensor *, dpct::queue_ptr) {
 
 void ggml_sycl_pq2_xmx_mul_mat(ggml_backend_sycl_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {
     GGML_ABORT("PQ2_0 XMX path is not built in");
+}
+
+bool ggml_sycl_pq2_xmx_mul_mat_multi(ggml_backend_sycl_context &, int, const ggml_tensor * const *, const ggml_tensor *,
+                                     float * const *) {
+    return false;
 }
 
 #endif // __INTEL_LLVM_COMPILER && !GGML_SYCL_NO_PQ2_XMX
